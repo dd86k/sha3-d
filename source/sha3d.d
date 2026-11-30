@@ -722,9 +722,11 @@ public struct KECCAKx(size_t lanes, uint digestSize,
     {
         checkAbsorbing();
         
+        // NOTE: assert(0) is kept with -release, reads below rely on it.
         size_t len = input[0].length;
         foreach (ref const(ubyte)[] e; input)
-            assert(e.length == len, "All lanes must be given the same length.");
+            if (e.length != len)
+                assert(0, "All lanes must be given the same length.");
         
         size_t i = pt;
         size_t o;
