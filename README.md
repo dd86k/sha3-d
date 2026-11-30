@@ -18,6 +18,8 @@ SHA3-224, SHA3-256, SHA3-384, SHA3-512, SHAKE-128, and SHAKE-256.
 Features:
 - A much faster alternative to keccak-tiny.
 - Implementation tested with DMD, GDC, and LDC compilers.
+  - Also tested with GDC on AArch64 and s390x (big-endian) under QEMU.
+- Hashing several messages at once with SIMD (`__vector`).
 - Compatible with HMAC templates (`std.digest.hmac`).
 - Creating your own XOFs (e.g., SHAKE-256/1024).
 - Tested against [buffer overflows and infinite loops](https://mouha.be/sha-3-buffer-overflow/).
@@ -74,6 +76,23 @@ assert(sha3_256.finish() == cast(ubyte[])
 
 There are numerous ways to avoid GC allocation. For example, when using a digest
 in a function scope, you can perform a scoped allocation (`scope dgst = new ...`).
+
+## Multi-message API (SIMD)
+
+`KECCAKx` hashes several equal-length messages at once using `__vector`,
+one Keccak state per vector lane. Useful for tree hashing or many fixed-size
+chunks. Any `KECCAK` type gives its multi-message variant with `.x!lanes`
+(e.g., `SHAKE256.x!2`). Use `isKECCAKxSupported!(lanes)` to check the lane
+count at compile time. DMD supports 2 lanes (128-bit), GDC up to what the
+target enables (e.g., 4 lanes with `-mavx2`), and LDC any count.
+
+```d
+SHA3_256.x!2 sha3_256x2;
+sha3_256x2.put(cast(const(ubyte)[])"abc", cast(const(ubyte)[])"xyz");
+ubyte[32][2] digests = sha3_256x2.finish();
+assert(digests[0] == sha3_256Of("abc"));
+assert(digests[1] == sha3_256Of("xyz"));
+```
 
 # License
 

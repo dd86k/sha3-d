@@ -13,8 +13,340 @@ private import core.bitop : rol, bswap;
 version (SHA3D_Trace)
     private import std.stdio;
 
-//TODO: Extra delimiter parameters (with delimiter2 and delimiter3)
-//      For TurboSHAKE, there are additional domain separators used.
+// DMD lacks vector shift operators, so vector rotations go through
+// SSE2 shift instructions instead.
+version (DigitalMars) version (D_SIMD)
+    private import core.simd : __simd_ib, XMM;
+
+/// Lane type, constants, and nominal round count of Keccak-p for a width.
+private template KeccakParams(uint width)
+{
+    // NOTE: Type selection
+    //
+    //       The b (input bits) parameter determines w (width in bits):
+    //
+    //       | b | 25 | 50 | 100 | 200 | 400 | 800 | 1600 | (state size)
+    //       | w |  1 |  2 |   4 |   8 |  16 |  32 |   64 | (word size)
+    //       | l |  0 |  1 |   2 |   3 |   4 |   5 |    6 | (lane size)
+    //
+    //       The official Keccak Team XKCP package only covers down to 200.
+    //       So, w=8:ubyte, w=16:ushort, w=32:uint, and w=64:ulong
+    
+    // NOTE: Rounds
+    //
+    //       FIPS 202 defines Keccak-p[b, nr] as the *last* nr rounds of
+    //       Keccak-f[b], with round indices going from 12+2l-nr to 12+2l-1.
+    //       So, reduced-round variants take RC constants from the end of
+    //       the table. For example, Keccak-p[1600,12] (the TurboSHAKE and
+    //       KangarooTwelve permutation) uses RC[12..24].
+    //
+    //       Extra rounds would be restarting from the end of the defined arrays:
+    //       "the preceding rounds for KECCAK-p[1600, 30] are indexed by
+    //       the integers from -6 to -1."
+    //       While possible, not supported by any implementation.
+    //
+    //       The nominal number of rounds is 12+2l: 24 for b=1600,
+    //       22 for b=800, 20 for b=400, 18 for b=200, 16 for b=100,
+    //       14 for b=50, and 12 for b=25.
+    
+    static if (width >= 1600)
+    {
+        /// RC values for Keccak-p[1600]
+        enum RC = [ // @suppress(dscanner.performance.enum_array_literal)
+            0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
+            0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
+            0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
+            0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
+            0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
+            0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
+        ];
+        /// Rho offsets for Keccak-p[1600]
+        enum RHO = [ // @suppress(dscanner.performance.enum_array_literal)
+             1,  3,  6, 10, 15, 21, 28, 36, 45, 55,  2, 14,
+            27, 41, 56,  8, 25, 43, 62, 18, 39, 61, 20, 44
+        ];
+        alias ktype = ulong; /// Lane type
+        enum nominalRounds = 24; /// Nominal round count
+    }
+    else static if (width >= 800)
+    {
+        /// RC values for Keccak-p[800]
+        enum RC = [ // @suppress(dscanner.performance.enum_array_literal)
+            0x00000001, 0x00008082, 0x0000808A, 0x80008000,
+            0x0000808B, 0x80000001, 0x80008081, 0x00008009,
+            0x0000008A, 0x00000088, 0x80008009, 0x8000000A,
+            0x8000808B, 0x0000008B, 0x00008089, 0x00008003,
+            0x00008002, 0x00000080, 0x0000800A, 0x8000000A,
+            0x80008081, 0x00008080, 0x80000001, 0x80008008
+        ];
+        /// Rho offsets for Keccak-p[800]
+        enum RHO = [ // @suppress(dscanner.performance.enum_array_literal)
+             1,  3,  6, 10, 15, 21, 28,  4, 13, 23,  2, 14,
+            27,  9, 24,  8, 25, 11, 30, 18,  7, 29, 20, 12
+        ];
+        alias ktype = uint; /// Lane type
+        enum nominalRounds = 22; /// Nominal round count
+    }
+    else static if (width >= 400)
+    {
+        /// RC values for Keccak-p[400]
+        enum RC = [ // @suppress(dscanner.performance.enum_array_literal)
+            0x0001, 0x8082, 0x808a, 0x8000,
+            0x808b, 0x0001, 0x8081, 0x8009,
+            0x008a, 0x0088, 0x8009, 0x000a,
+            0x808b, 0x008b, 0x8089, 0x8003,
+            0x8002, 0x0080, 0x800a, 0x000a,
+            0x8081, 0x8080, 0x0001, 0x8008
+        ];
+        /// Rho offsets for Keccak-p[400]
+        enum RHO = [ // @suppress(dscanner.performance.enum_array_literal)
+            1,  3, 6, 10, 15,  5, 12, 4, 13,  7, 2, 14,
+            11, 9, 8,  8,  9, 11, 14, 2,  7, 13, 4, 12
+        ];
+        alias ktype = ushort; /// Lane type
+        enum nominalRounds = 20; /// Nominal round count
+    }
+    else static if (width >= 200)
+    {
+        /// RC values for Keccak-p[200]
+        enum RC = [ // @suppress(dscanner.performance.enum_array_literal)
+            0x01, 0x82, 0x8a, 0x00,
+            0x8b, 0x01, 0x81, 0x09,
+            0x8a, 0x88, 0x09, 0x0a,
+            0x8b, 0x8b, 0x89, 0x03,
+            0x02, 0x80, 0x0a, 0x0a,
+            0x81, 0x80, 0x01, 0x08
+        ];
+        /// Rho offsets for Keccak-p[200]
+        enum RHO = [ // @suppress(dscanner.performance.enum_array_literal)
+            1, 3, 6, 2, 7, 5, 4, 4, 5, 7, 2, 6,
+            3, 1, 0, 0, 1, 3, 6, 2, 7, 5, 4, 4,
+        ];
+        alias ktype = ubyte; /// Lane type
+        enum nominalRounds = 18; /// Nominal round count
+    }
+    else
+        static assert(0, "Unsupported width parameter");
+    
+    // KeccakRhoOffsets[i] = ((i+1)*(i+2)/2) % w;
+    /// Pi lane indexes.
+    enum PI = [ // @suppress(dscanner.performance.enum_array_literal)
+        10,  7, 11, 17, 18, 3,  5, 16,  8, 21, 24, 4,
+        15, 23, 19, 13, 12, 2, 20, 14, 22,  9,  6, 1
+    ];
+}
+
+/// True if KECCAKx supports this lane count and width with the current
+/// compiler and target.
+///
+/// DMD only supports 128-bit SSE2 vectors (D_SIMD) with lanes of 16 bits
+/// or more (e.g., 2 lanes for width 1600). GDC supports vector sizes enabled for
+/// the target (e.g., 256-bit with -mavx2). LDC supports any size, splitting
+/// vectors wider than the target allows.
+public template isKECCAKxSupported(size_t lanes, uint width = 1600)
+{
+    private alias E = KeccakParams!width.ktype;
+    static if (lanes < 2 || is(__vector(E[lanes])) == false)
+        enum isKECCAKxSupported = false;
+    else version (DigitalMars)
+    {
+        version (D_SIMD)
+            enum isKECCAKxSupported = lanes * E.sizeof == 16 && E.sizeof >= 2;
+        else
+            enum isKECCAKxSupported = false;
+    }
+    else
+        enum isKECCAKxSupported = true;
+}
+
+/// Rotates v left by n bits, or each element of v if it is a vector.
+pragma(inline, true)
+private T rotl(uint n, T)(T v)
+{
+    static if (is(T == __vector(E[N]), E, size_t N))
+    {
+        enum bits = E.sizeof * 8;
+        static if (n % bits == 0)
+            return v;
+        else version (DigitalMars)
+        {
+            static if (E.sizeof == 8)
+                return cast(T)__simd_ib(XMM.PSLLQ, v, n) |
+                    cast(T)__simd_ib(XMM.PSRLQ, v, bits - n);
+            else static if (E.sizeof == 4)
+                return cast(T)__simd_ib(XMM.PSLLD, v, n) |
+                    cast(T)__simd_ib(XMM.PSRLD, v, bits - n);
+            else static if (E.sizeof == 2)
+                return cast(T)__simd_ib(XMM.PSLLW, v, n) |
+                    cast(T)__simd_ib(XMM.PSRLW, v, bits - n);
+            else
+                static assert(0, "DMD cannot rotate vectors of bytes");
+        }
+        else
+            return (v << n) | (v >> (bits - n));
+    }
+    else
+    {
+        static if (n % (T.sizeof * 8) == 0)
+            return v;
+        else
+            return rol(v, n);
+    }
+}
+
+/// Applies one Keccak-p round with round constant rc to state st.
+///
+/// T is either the lane type or a vector of lanes from independent states.
+pragma(inline, true)
+private void keccakRound(uint width, T, E)(ref T[25] st, E rc)
+{
+    alias P = KeccakParams!width;
+    T[5] bc = void;
+    T t = void;
+    
+    // Theta
+    static foreach (i; 0..5)
+        bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^ st[i + 15] ^ st[i + 20];
+    static foreach (i; 0..5)
+    {
+        t = bc[(i + 4) % 5] ^ rotl!1(bc[(i + 1) % 5]);
+        static foreach (j; 0..25)
+            static if (j % 5 == i)
+                st[j] ^= t;
+    }
+    
+    // Rho and Pi
+    t = st[1];
+    static foreach (i; 0..24)
+    {{
+        T tmp = st[P.PI[i]];
+        st[P.PI[i]] = rotl!(P.RHO[i])(t);
+        t = tmp;
+    }}
+    
+    // Chi
+    static foreach (j; 0..25)
+        static if (j % 5 == 0)
+        {
+            static foreach (k; 0..5)
+                bc[k] = st[j + k];
+            static foreach (k; 0..5)
+                st[j + k] ^= (~bc[(k + 1) % 5]) & bc[(k + 2) % 5];
+        }
+    
+    // Iota
+    T vrc = rc;
+    st[0] ^= vrc;
+}
+
+/// Swaps the byte order of every lane in words.
+version (BigEndian)
+private void swapLanes(E)(E[] words)
+{
+    static if (E.sizeof >= 4)
+    {
+        foreach (ref E s; words)
+            s = bswap(s);
+    }
+    else static if (E.sizeof == 2)
+    {
+        foreach (ref E s; words)
+            s = cast(E)((s << 8) | (s >> 8));
+    }
+    // E.sizeof == 1: byte swap is a no-op
+}
+
+/// Sponge position, padding, and finish logic shared by KECCAK and KECCAKx.
+///
+/// The host struct provides rate, delim, shakeSize, digestSizeBytes, start,
+/// transform, byteAt(i, lane), and extract(output, at, from, length).
+private mixin template KeccakSponge(size_t lanes)
+{
+    static if (lanes == 1)
+        private alias Digests = ubyte[digestSizeBytes];
+    else
+        private alias Digests = ubyte[digestSizeBytes][lanes];
+
+    private size_t pt;   // Left-over sponge pointer, shared by all lanes
+    static if (shakeSize)
+    {
+        private bool squeezing;   // XOF has been finalized and is squeezing
+        private size_t squeezePos; // Byte offset into current squeeze block
+    }
+
+    /// Asserts that no data is fed once SHAKE started squeezing.
+    private void checkAbsorbing()
+    {
+        static if (shakeSize)
+            assert(squeezing == false,
+                "Cannot put data once squeezing has started, call start() to reset.");
+    }
+
+    /// Marks the delimiter at the end of each message and the final padding bit.
+    private void pad()
+    {
+        foreach (l; 0..lanes)
+        {
+            byteAt(pt, l) ^= delim;
+            byteAt(rate - 1, l) ^= 0x80;
+        }
+    }
+
+    /// Returns the digests, resetting the state for SHA-3 and continuing
+    /// the output stream for SHAKE.
+    private Digests spongeFinish()
+    {
+        Digests output = void;
+
+        static if (shakeSize)
+        {
+            // First call pads and starts squeezing. Later calls continue
+            // the stream so XOFs can be used as unbounded output generators.
+            if (squeezing == false)
+            {
+                pad();
+                squeezePos = rate; // Force a transform before the first byte
+                squeezing = true;
+            }
+
+            size_t o;
+            while (o < digestSizeBytes)
+            {
+                if (squeezePos >= rate)
+                {
+                    transform;
+                    squeezePos = 0;
+                }
+                size_t take = rate - squeezePos;
+                if (take > digestSizeBytes - o)
+                    take = digestSizeBytes - o;
+                extract(output, o, squeezePos, take);
+                o += take;
+                squeezePos += take;
+            }
+        }
+        else // SHA-3
+        {
+            pad();
+            transform;
+            extract(output, 0, 0, digestSizeBytes);
+        }
+
+        version (SHA3D_Trace)
+        {
+            static if (__traits(hasMember, typeof(this), "verbose"))
+                if (verbose) writeln("HASH=", toHexString!(LetterCase.lower)(output));
+        }
+
+        // Reset following the std.digest convention, also clearing
+        // potentially sensitive data.
+        static if (shakeSize == 0)
+            start();
+
+        return output;
+    }
+}
+
 /// Template API SHA-3/SHAKE implementation using the Keccak function.
 ///
 /// It is highly recommended to use the SHA3_224, SHA3_256, SHA3_384, SHA3_512,
@@ -58,133 +390,32 @@ version (SHA3D_Trace)
 /// and cSHAKE are currently not supported.
 ///
 /// Throws: No exceptions are thrown.
-public struct KECCAK(uint digestSize,
-    uint shakeSize = 0, uint width = 1600, size_t rounds = 24)
+public struct KECCAK(uint digestSize, uint shakeSize = 0, uint width = 1600, size_t rounds = 24)
 {
-    version (SHA3D_Trace) {} else
+    version (SHA3D_Trace) {} else // logging gets difficult otherwise
     {
         @safe: @nogc: nothrow: pure:
     }
     
-    static assert(width % 25 == 0, "Width must be a multiple of 25.");
-    static assert(width <= 1600, "Width can't be over 1600 bits.");
-    static assert(width >=  200, "Widths under 200 bits are currently not supported.");
+    static assert(width % 25 == 0,  "Width must be a multiple of 25.");
+    static assert(width <= 1600,    "Width can't be over 1600 bits.");
+    static assert(width >=  200,    "Widths under 200 bits are currently not supported.");
     static assert(rounds <= nominalRounds,
         "Can't have more rounds than the nominal count for this width.");
-    static assert(rounds   >  0, "Must have one or more rounds.");
-    static assert(digestSize > 0, "digestSize must be greater than zero.");
+    static assert(rounds   >  0,    "Must have one or more rounds.");
+    static assert(digestSize > 0,   "digestSize must be greater than zero.");
     static assert(digestSize * 2 < width,
         "Capacity (2 * digestSize) must be smaller than width.");
     
-    // NOTE: Type selection
-    //
-    //       The b (input bits) parameter determines w (width in bits):
-    //
-    //       | b | 25 | 50 | 100 | 200 | 400 | 800 | 1600 | (state size)
-    //       | w |  1 |  2 |   4 |   8 |  16 |  32 |   64 | (word size)
-    //       | l |  0 |  1 |   2 |   3 |   4 |   5 |    6 | (lane size)
-    //
-    //       The official Keccak Team XKCP package only covers down to 200.
-    //       So, w=8:ubyte, w=16:ushort, w=32:uint, and w=64:ulong
-    
-    // NOTE: Rounds
-    //
-    //       FIPS 202 defines Keccak-p[b, nr] as the *last* nr rounds of
-    //       Keccak-f[b], with round indices going from 12+2l-nr to 12+2l-1.
-    //       So, reduced-round variants take RC constants from the end of
-    //       the table. For example, Keccak-p[1600,12] (the TurboSHAKE and
-    //       KangarooTwelve permutation) uses RC[12..24].
-    //
-    //       Extra rounds would be restarting from the end of the defined arrays:
-    //       "the preceding rounds for KECCAK-p[1600, 30] are indexed by
-    //       the integers from -6 to -1."
-    //       While possible, not supported by any implementation.
-    //
-    //       The nominal number of rounds is 12+2l: 24 for b=1600,
-    //       22 for b=800, 20 for b=400, 18 for b=200, 16 for b=100,
-    //       14 for b=50, and 12 for b=25.
-    
-    static if (width >= 1600)
-    {
-        /// RC values for Keccak-p[1600]
-        private enum K_RC_IMPL = [ // @suppress(dscanner.performance.enum_array_literal)
-            0x0000000000000001, 0x0000000000008082, 0x800000000000808a, 0x8000000080008000,
-            0x000000000000808b, 0x0000000080000001, 0x8000000080008081, 0x8000000000008009,
-            0x000000000000008a, 0x0000000000000088, 0x0000000080008009, 0x000000008000000a,
-            0x000000008000808b, 0x800000000000008b, 0x8000000000008089, 0x8000000000008003,
-            0x8000000000008002, 0x8000000000000080, 0x000000000000800a, 0x800000008000000a,
-            0x8000000080008081, 0x8000000000008080, 0x0000000080000001, 0x8000000080008008
-        ];
-        private enum K_RHO_IMPL = [ // @suppress(dscanner.performance.enum_array_literal)
-             1,  3,  6, 10, 15, 21, 28, 36, 45, 55,  2, 14,
-            27, 41, 56,  8, 25, 43, 62, 18, 39, 61, 20, 44
-        ];
-        alias ktype = ulong;
-        private enum nominalRounds = 24;
-    }
-    else static if (width >= 800)
-    {
-        /// RC values for Keccak-p[800]
-        private enum K_RC_IMPL = [ // @suppress(dscanner.performance.enum_array_literal)
-            0x00000001, 0x00008082, 0x0000808A, 0x80008000,
-            0x0000808B, 0x80000001, 0x80008081, 0x00008009,
-            0x0000008A, 0x00000088, 0x80008009, 0x8000000A,
-            0x8000808B, 0x0000008B, 0x00008089, 0x00008003,
-            0x00008002, 0x00000080, 0x0000800A, 0x8000000A,
-            0x80008081, 0x00008080, 0x80000001, 0x80008008
-        ];
-        private enum K_RHO_IMPL = [ // @suppress(dscanner.performance.enum_array_literal)
-             1,  3,  6, 10, 15, 21, 28,  4, 13, 23,  2, 14,
-            27,  9, 24,  8, 25, 11, 30, 18,  7, 29, 20, 12
-        ];
-        alias ktype = uint;
-        private enum nominalRounds = 22;
-    }
-    else static if (width >= 400)
-    {
-        /// RC values for Keccak-p[400]
-        private enum K_RC_IMPL = [ // @suppress(dscanner.performance.enum_array_literal)
-            0x0001, 0x8082, 0x808a, 0x8000,
-            0x808b, 0x0001, 0x8081, 0x8009,
-            0x008a, 0x0088, 0x8009, 0x000a,
-            0x808b, 0x008b, 0x8089, 0x8003,
-            0x8002, 0x0080, 0x800a, 0x000a,
-            0x8081, 0x8080, 0x0001, 0x8008
-        ];
-        private enum K_RHO_IMPL = [ // @suppress(dscanner.performance.enum_array_literal)
-            1,  3, 6, 10, 15,  5, 12, 4, 13,  7, 2, 14,
-            11, 9, 8,  8,  9, 11, 14, 2,  7, 13, 4, 12
-        ];
-        alias ktype = ushort;
-        private enum nominalRounds = 20;
-    }
-    else static if (width >= 200)
-    {
-        /// RC values for Keccak-p[200]
-        private enum K_RC_IMPL = [ // @suppress(dscanner.performance.enum_array_literal)
-            0x01, 0x82, 0x8a, 0x00,
-            0x8b, 0x01, 0x81, 0x09,
-            0x8a, 0x88, 0x09, 0x0a,
-            0x8b, 0x8b, 0x89, 0x03,
-            0x02, 0x80, 0x0a, 0x0a,
-            0x81, 0x80, 0x01, 0x08
-        ];
-        private enum K_RHO_IMPL = [ // @suppress(dscanner.performance.enum_array_literal)
-            1, 3, 6, 2, 7, 5, 4, 4, 5, 7, 2, 6,
-            3, 1, 0, 0, 1, 3, 6, 2, 7, 5, 4, 4,
-        ];
-        alias ktype = ubyte;
-        private enum nominalRounds = 18;
-    }
-    else
-        static assert(0, "Unsupported width parameter");
+    private alias P = KeccakParams!width;
+    alias ktype = P.ktype; /// Lane type for this width
+    private enum nominalRounds = P.nominalRounds;
     
     /// RC constants.
     ///
     /// Keccak-p[b, nr] uses round indices 12+2l-nr to 12+2l-1, so
     /// reduced-round variants take the last constants, not the first.
-    private immutable static ktype[rounds] K_RC =
-        K_RC_IMPL[nominalRounds - rounds..nominalRounds];
+    private immutable static ktype[rounds] K_RC = P.RC[nominalRounds - rounds..nominalRounds];
     
     static if (shakeSize)
     {
@@ -220,16 +451,6 @@ public struct KECCAK(uint digestSize,
         private enum digestSizeBytes = digestSize / 8; /// Digest size in bytes
     }
     
-    // KeccakRhoOffsets[i] = ((i+1)*(i+2)/2) % w;
-    // NOTE: rol *wants* const int
-    /// Rho indexes.
-    private immutable static int[24] K_RHO = K_RHO_IMPL;
-    /// PI indexes.
-    private immutable static size_t[24] K_PI = [
-        10,  7, 11, 17, 18, 3,  5, 16,  8, 21, 24, 4,
-        15, 23, 19, 13, 12, 2, 20, 14, 22,  9,  6, 1
-    ];
-    
     /// Block size in bits as required for HMAC.
     ///
     /// It is calculated using: width - digestSize * 2.
@@ -253,13 +474,11 @@ public struct KECCAK(uint digestSize,
         private ubyte[state8Size]  state8; // state (ubyte)
     }
     static assert(state.sizeof == state8.sizeof, "State alias mismatch");
-    
-    private size_t pt;   // Left-over sponge pointer
-    static if (shakeSize)
-    {
-        private bool squeezing;   // XOF has been finalized and is squeezing
-        private size_t squeezePos; // Byte offset into current squeeze block
-    }
+
+    mixin KeccakSponge!1;
+
+    /// KECCAKx with the same parameters, hashing lanes messages at once.
+    alias x(size_t lanes) = KECCAKx!(lanes, digestSize, shakeSize, width, rounds);
 
     version (SHA3D_Trace) // For tests anyway
     {
@@ -287,9 +506,7 @@ public struct KECCAK(uint digestSize,
     /// Params: input = Input data to digest
     void put(scope const(ubyte)[] input...) @trusted
     {
-        static if (shakeSize)
-            assert(squeezing == false,
-                "Cannot put data once squeezing has started, call start() to reset.");
+        checkAbsorbing();
 
         size_t i = pt;
         
@@ -342,68 +559,23 @@ public struct KECCAK(uint digestSize,
     /// Returns: Digest.
     ubyte[digestSizeBytes] finish()
     {
-        static if (shakeSize)
-        {
-            // On the first call, mark the delimiter and padding, then start
-            // squeezing. Subsequent calls continue squeezing the stream so
-            // that XOFs can be used as unbounded output generators.
-            if (!squeezing)
-            {
-                state8[pt] ^= delim;
-                state8[rate - 1] ^= 0x80;
-                squeezePos = rate; // Force a transform before the first byte
-                squeezing = true;
-            }
-
-            ubyte[digestSizeBytes] output = void;
-            size_t o;
-            while (o < digestSizeBytes)
-            {
-                if (squeezePos >= rate)
-                {
-                    transform;
-                    squeezePos = 0;
-                }
-                size_t take = rate - squeezePos;
-                if (take > digestSizeBytes - o)
-                    take = digestSizeBytes - o;
-                output[o .. o + take] = state8[squeezePos .. squeezePos + take];
-                o += take;
-                squeezePos += take;
-            }
-
-            version (SHA3D_Trace)
-            {
-                if (verbose) writeln("HASH=", toHexString!(LetterCase.lower)(output));
-            }
-
-            return output;
-        }
-        else // SHA-3
-        {
-            // Mark delimiter at end of message and padding at the end of sponge.
-            state8[pt] ^= delim;
-            state8[rate - 1] ^= 0x80;
-
-            transform;
-
-            ubyte[digestSizeBytes] output = state8[0..digestSizeBytes];
-
-            version (SHA3D_Trace)
-            {
-                if (verbose) writeln("HASH=", toHexString!(LetterCase.lower)(output));
-            }
-
-            // Reset the state, following the std.digest convention.
-            // This also clears potentially sensitive data.
-            start();
-
-            return output;
-        }
+        return spongeFinish();
     }
-    
+
 private:
-    
+
+    /// Byte i of the sponge state, lane is always 0.
+    ref ubyte byteAt(size_t i, size_t lane) return
+    {
+        return state8[i];
+    }
+
+    /// Copies length state bytes starting at from into output at at.
+    void extract(ref ubyte[digestSizeBytes] output, size_t at, size_t from, size_t length)
+    {
+        output[at..at + length] = state8[from..from + length];
+    }
+
     void transform()
     {
         version (BigEndian) swap;
@@ -417,27 +589,10 @@ private:
         //       optimizer must assume aliases other memory, forcing every
         //       step through memory. Locals can be kept in registers.
         ktype[stateSize] st = state;
-        ktype[5] bc = void; // Transformation data
-        ktype t = void;     // Transformation temporary
 
         for (size_t round; round < rounds; ++round)
         {
-            // Theta
-            THETA1(st, bc, 0); THETA1(st, bc, 1); THETA1(st, bc, 2);
-            THETA1(st, bc, 3); THETA1(st, bc, 4);
-            THETA2(st, bc, t, 0); THETA2(st, bc, t, 1); THETA2(st, bc, t, 2);
-            THETA2(st, bc, t, 3); THETA2(st, bc, t, 4);
-            t = st[1];
-            // Rho
-            RHO(st, t, 0); RHO(st, t, 1); RHO(st, t, 2); RHO(st, t, 3); RHO(st, t, 4);
-            RHO(st, t, 5); RHO(st, t, 6); RHO(st, t, 7); RHO(st, t, 8); RHO(st, t, 9);
-            RHO(st, t, 10); RHO(st, t, 11); RHO(st, t, 12); RHO(st, t, 13); RHO(st, t, 14);
-            RHO(st, t, 15); RHO(st, t, 16); RHO(st, t, 17); RHO(st, t, 18); RHO(st, t, 19);
-            RHO(st, t, 20); RHO(st, t, 21); RHO(st, t, 22); RHO(st, t, 23);
-            // Chi
-            CHI(st, bc, 0); CHI(st, bc, 5); CHI(st, bc, 10); CHI(st, bc, 15); CHI(st, bc, 20);
-            // Iota
-            st[0] ^= K_RC[round];
+            keccakRound!width(st, K_RC[round]);
 
             version (SHA3D_Trace)
             {
@@ -460,63 +615,10 @@ private:
         version (BigEndian) swap;
     }
 
-    pragma(inline, true)
-    static void THETA1(ref ktype[stateSize] st, ref ktype[5] bc, size_t i)
-    {
-        bc[i] = st[i] ^ st[i + 5] ^ st[i + 10] ^
-            st[i + 15] ^ st[i + 20];
-    }
-
-    pragma(inline, true)
-    static void THETA2(ref ktype[stateSize] st, ref ktype[5] bc, ref ktype t, size_t i)
-    {
-        t = bc[(i + 4) % 5] ^ rol(bc[(i + 1) % 5], 1);
-        st[     i] ^= t;
-        st[ 5 + i] ^= t;
-        st[10 + i] ^= t;
-        st[15 + i] ^= t;
-        st[20 + i] ^= t;
-    }
-
-    pragma(inline, true)
-    static void RHO(ref ktype[stateSize] st, ref ktype t, size_t i)
-    {
-        size_t j = K_PI[i];
-        ktype tmp = st[j];
-        st[j] = rol(t, K_RHO[i]);
-        t = tmp;
-    }
-
-    pragma(inline, true)
-    static void CHI(ref ktype[stateSize] st, ref ktype[5] bc, size_t j)
-    {
-        bc[0] = st[j];
-        bc[1] = st[j + 1];
-        bc[2] = st[j + 2];
-        bc[3] = st[j + 3];
-        bc[4] = st[j + 4];
-
-        st[j]     ^= (~bc[1]) & bc[2];
-        st[j + 1] ^= (~bc[2]) & bc[3];
-        st[j + 2] ^= (~bc[3]) & bc[4];
-        st[j + 3] ^= (~bc[4]) & bc[0];
-        st[j + 4] ^= (~bc[0]) & bc[1];
-    }
-    
     version (BigEndian)
     void swap()
     {
-        static if (ktype.sizeof >= 4)
-        {
-            foreach (ref s; state)
-                s = bswap(s);
-        }
-        else static if (ktype.sizeof == 2)
-        {
-            foreach (ref s; state)
-                s = cast(ktype)((s << 8) | (s >> 8));
-        }
-        // ktype.sizeof == 1: byte swap is a no-op
+        swapLanes(state);
     }
 }
 
@@ -554,6 +656,248 @@ auto sha3_512Of(T...)(T data) { return digest!(SHA3_512, T)(data); }
 auto shake128Of(T...)(T data) { return digest!(SHAKE128, T)(data); }
 /// Ditto
 auto shake256Of(T...)(T data) { return digest!(SHAKE256, T)(data); }
+
+/// Template API for hashing several messages at once with SIMD vectors.
+///
+/// Runs one Keccak state per lane in lockstep, with each vector holding the
+/// same word of every state. Each put call takes one message per lane and
+/// all of them must be the same length. finish returns one digest per lane,
+/// each identical to what KECCAK gives for that lane's message.
+///
+/// Parameters after lanes match KECCAK. Check $(D isKECCAKxSupported) for
+/// which lane counts the compiler and target can do.
+///
+/// Examples:
+/// ---
+/// SHA3_256.x!2 sha3_256x2; // or KECCAKx!(2, 256)
+/// sha3_256x2.put(cast(const(ubyte)[])"abc", cast(const(ubyte)[])"def");
+/// ubyte[32][2] digests = sha3_256x2.finish();
+/// ---
+///
+/// Params:
+///   lanes = Number of messages hashed at once.
+///   digestSize = Digest size in bits.
+///   shakeSize = SHAKE XOF digest size in bits, replacing digest size. Defaults to 0 for SHA-3.
+///   width = Permutation size in bits. Defaults to 1600.
+///   rounds = Number of rounds for transformation function. Defaults to 24.
+///
+/// Throws: No exceptions are thrown.
+public struct KECCAKx(size_t lanes, uint digestSize,
+    uint shakeSize = 0, uint width = 1600, size_t rounds = 24)
+{
+    @safe: @nogc: nothrow: pure:
+    
+    static assert(isKECCAKxSupported!(lanes, width),
+        "Lane count and width not supported here, see isKECCAKxSupported.");
+    
+    private alias K = KECCAK!(digestSize, shakeSize, width, rounds);
+    alias ktype = K.ktype; /// Lane type for this width
+    alias vtype = __vector(ktype[lanes]); /// Vector of one lane per state
+    
+    /// Block size in bits as required for HMAC.
+    enum blockSize = K.blockSize;
+    
+    private enum rate = K.rate; /// Sponge rate in bytes
+    private enum delim = K.delim; /// Padding delimiter when finishing
+    private enum digestSizeBytes = K.digestSizeBytes; /// Digest size in bytes per lane
+    
+    union
+    {
+        private vtype[25] state; // state
+        private ktype[25 * lanes] words; // word w of lane l at w * lanes + l
+        private ubyte[ktype.sizeof][lanes][25] state8; // [word][lane][byte]
+    }
+    
+    mixin KeccakSponge!lanes;
+    
+    /// Initiate or reset the state of the instance.
+    void start()
+    {
+        this = typeof(this).init;
+    }
+    
+    /// Feed one message per lane, all of the same length.
+    /// Params: input = Input data to digest, one per lane
+    void put(scope const(ubyte)[][lanes] input...) @trusted
+    {
+        checkAbsorbing();
+        
+        size_t len = input[0].length;
+        foreach (ref const(ubyte)[] e; input)
+            assert(e.length == len, "All lanes must be given the same length.");
+        
+        size_t i = pt;
+        size_t o;
+        
+        // Bytewise until word aligned.
+        for (; o < len && i % ktype.sizeof; ++o)
+        {
+            foreach (l; 0..lanes)
+                byteAt(i, l) ^= input[l].ptr[o];
+            if (++i >= rate)
+            {
+                transform;
+                i = 0;
+            }
+        }
+        
+        // Wordwise, gathering the same word of each message into a vector.
+        static assert(rate % ktype.sizeof == 0);
+        for (; len - o >= ktype.sizeof; o += ktype.sizeof)
+        {
+            vtype v = void;
+            foreach (l; 0..lanes)
+                (cast(ubyte*)&v.array[l])[0..ktype.sizeof] =
+                    input[l].ptr[o..o + ktype.sizeof];
+            state[i / ktype.sizeof] ^= v;
+            i += ktype.sizeof;
+            if (i >= rate)
+            {
+                transform;
+                i = 0;
+            }
+        }
+        
+        // Remainder bytewise, never reaching the end of the rate.
+        for (; o < len; ++o, ++i)
+        {
+            foreach (l; 0..lanes)
+                byteAt(i, l) ^= input[l].ptr[o];
+        }
+        
+        pt = i;
+    }
+    
+    /// Returns the finished hashes, one per lane.
+    ///
+    /// Like KECCAK, SHA-3 resets the state and SHAKE keeps squeezing on
+    /// further calls until start() is called.
+    /// Returns: Digests.
+    ubyte[digestSizeBytes][lanes] finish()
+    {
+        return spongeFinish();
+    }
+    
+private:
+    
+    /// Byte i of the sponge state of lane l.
+    ref ubyte byteAt(size_t i, size_t l) return
+    {
+        return state8[i / ktype.sizeof][l][i % ktype.sizeof];
+    }
+    
+    /// Copies length state bytes of every lane starting at from into output at at.
+    void extract(ref ubyte[digestSizeBytes][lanes] output, size_t at, size_t from, size_t length)
+    {
+        foreach (l; 0..lanes)
+            foreach (k; 0..length)
+                output[l][at + k] = byteAt(from + k, l);
+    }
+    
+    /// Applies the permutation to every lane.
+    void transform()
+    {
+        version (BigEndian) swapLanes(words);
+        
+        vtype[25] st = state; // See KECCAK.transform for why a local
+        for (size_t round; round < rounds; ++round)
+            keccakRound!width(st, K.K_RC[round]);
+        state = st;
+        
+        version (BigEndian) swapLanes(words);
+    }
+}
+
+/// Two lanes of 64 bits are available on every x86-64 compiler.
+version (X86_64) @safe unittest
+{
+    static assert(isKECCAKxSupported!2);
+    
+    SHA3_256.x!2 h;
+    h.put(cast(const(ubyte)[])"abc", cast(const(ubyte)[])"xyz");
+    ubyte[32][2] r = h.finish();
+    assert(r[0].toHexLower() ==
+        "3a985da74fe225b2045c172d6bd390bd855f086e3e9d525b46bfe24511431532");
+    assert(r[1] == sha3_256Of("xyz"));
+    
+    // Custom definitions work the same way
+    alias SHAKE256_160 = KECCAK!(256, 160);
+    static assert(is(SHAKE256_160.x!2 == KECCAKx!(2, 256, 160)));
+}
+
+/// Checks every lane of KECCAKx against KECCAK, fed in uneven chunks.
+version (unittest)
+private void testKECCAKx(size_t lanes, uint digestSize,
+    uint shakeSize = 0, uint width = 1600, size_t rounds = 24)()
+{
+    static if (isKECCAKxSupported!(lanes, width))
+    {
+        alias S = KECCAK!(digestSize, shakeSize, width, rounds);
+        alias X = KECCAKx!(lanes, digestSize, shakeSize, width, rounds);
+        
+        ubyte[700][lanes] data;
+        foreach (l; 0..lanes)
+            foreach (k, ref ubyte b; data[l])
+                b = cast(ubyte)(k * 7 + l * 31 + 1);
+        
+        enum r = S.rate;
+        static immutable size_t[] lengths = [
+            0, 1, 3, 7, 8, 9, 15, 17, r - 1, r, r + 1, 2 * r + 5, 700
+        ];
+        X x;
+        foreach (size_t len; lengths)
+        {
+            S[lanes] ref_;
+            foreach (l; 0..lanes)
+                ref_[l].put(data[l][0..len]);
+            
+            size_t o, chunk = 1;
+            while (o < len)
+            {
+                size_t e = o + chunk > len ? len : o + chunk;
+                const(ubyte)[][lanes] part;
+                foreach (l; 0..lanes)
+                    part[l] = data[l][o..e];
+                x.put(part);
+                o = e;
+                chunk = chunk * 2 + 1;
+            }
+            
+            // SHAKE: second call checks the squeeze stream continues
+            foreach (_; 0..(shakeSize ? 2 : 1))
+            {
+                typeof(x.finish()) got = x.finish();
+                foreach (l; 0..lanes)
+                    assert(got[l] == ref_[l].finish());
+            }
+            static if (shakeSize)
+                x.start();
+        }
+    }
+}
+
+/// KECCAKx matches KECCAK for each lane.
+@safe unittest
+{
+    static foreach (size_t n; [2, 4, 8])
+    {
+        testKECCAKx!(n, 224);
+        testKECCAKx!(n, 256);
+        testKECCAKx!(n, 384);
+        testKECCAKx!(n, 512);
+        testKECCAKx!(n, 128, 128);
+        testKECCAKx!(n, 256, 256);
+        testKECCAKx!(n, 256, 1000); // XOF longer than the rate
+        testKECCAKx!(n, 128, 256, 1600, 12); // TurboSHAKE128
+    }
+    // Smaller widths, 128-bit and 256-bit vectors
+    testKECCAKx!(4, 256, 0, 800, 22);
+    testKECCAKx!(8, 256, 0, 800, 22);
+    testKECCAKx!(8, 128, 128, 400, 20);
+    testKECCAKx!(16, 128, 128, 400, 20);
+    testKECCAKx!(16, 64, 0, 200, 18);
+    testKECCAKx!(32, 64, 0, 200, 18);
+}
 
 // Unittests based on https://www.di-mgt.com.au/sha_testvectors.html
 
